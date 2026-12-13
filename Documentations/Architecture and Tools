@@ -1,0 +1,122 @@
+# Infernexa: Architecture and Tools
+
+Dec 13, 2026 · @Jyotsna Akhil Paila
+
+## At a glance
+
+Infernexa takes any Hugging Face LLM, optimizes it automatically, serves it, and measures every gain against vLLM and TensorRT-LLM. It has six layers. Traffic flows down from the workloads to an engine. Models flow in from the side through the optimizer. Every run ends in the evidence layer, which produces the numbers you quote in interviews.
+
+| Layer | One-line job | Built in phase |
+| --- | --- | --- |
+| 1. Workloads | Replay three simulated customers: chatbot, long documents, long answers | 2 |
+| 2. Streaming API | One OpenAI-style endpoint in front of every engine, so comparisons are fair | 6 |
+| 3. Serving engines | Your engine (scheduler, paged KV cache, prefill/decode, TP) beside vLLM and TensorRT-LLM baselines | 2, 6 |
+| 4. Optimizer pipeline | Capture a graph with torch.export, then apply passes: quantize, prune, swap kernels, shard | 4, 5, 6 |
+| 5. Triton kernels | Your own GPU code (RMSNorm, RoPE, attention, quantized matmul), verified against PyTorch | 3, 4, 5 |
+| 6. Evidence | TTFT, TPOT, goodput, memory, accuracy, Nsight traces, and the before-and-after report | 2 onward |
+
+The main study plan is [Infernexa: AI Infra Study Plan](https://claude.ai/artifact/V21JyoQzwyacsnrMM2DNH9).
+
+## Architecture
+
+&#91;embedded content: Infernexa architecture · 6 layers\]
+
+Requests move top to bottom: workloads, the API, then one of three engines. The optimizer runs offline on the right and hands your engine an optimized model, using your Triton kernels. Every run, from any engine, lands in the evidence layer.
+
+## Layer by layer
+
+Each layer has one owner folder in the repo, clear inputs and outputs, and a test that proves it works.
+
+| Layer | Folder | Input | Output | Key design choice | Proof it works |
+| --- | --- | --- | --- | --- | --- |
+| Workloads | `bench/workloads.py` | Workload name, seed, request rate | Stream of timed requests (prompt, max tokens, arrival time) | Seeded and versioned, real tokenizer lengths, shared-prefix cases | Same seed gives the same requests |
+| Streaming API | `api/` | OpenAI-style chat request | Server-sent token stream | One endpoint, backend chosen by config: `infernexa`, `vllm` or `trtllm` | Same request returns the same greedy text from each backend |
+| Your engine | `engine/`, `parallel/` | Optimized model + requests | Tokens, per-step timings | Continuous batching with a token budget, paged KV blocks, chunked prefill, prefix caching, TP across 2 GPUs | Batched output equals one-at-a-time output |
+| Baselines | `baselines/` | HF model or checkpoint | Running vLLM / TRT-LLM server | Pinned versions, same model and workloads | Health check and a smoke benchmark |
+| Optimizer pipeline | `capture/`, `passes/` | HF model + target (e.g. lowest cost under 500 ms TTFT) | Optimized model + a pass log | `torch.export` to ATen graph; each pass has `match`, `rewrite`, `verify` | Each pass keeps outputs within tolerance and quality within budget |
+| Triton kernels | `kernels/` | Tensors | Tensors | Registered as `torch.library` custom ops so passes can swap them in | pytest against PyTorch across shapes and dtypes |
+| Evidence | `bench/`, `results/` | Raw per-request JSONL, traces, eval scores | `report.md`, charts | Manifest per run, repeats, one change at a time | Another person reproduces a number from the manifest |
+
+**How the layers talk:** the load generator calls the API over HTTP. The API calls your engine in-process, or vLLM/TRT-LLM over HTTP. The optimizer runs offline, before serving, and hands the engine an optimized model. Kernels are called from inside the model's forward pass. Every component writes to the evidence layer; nothing reads from it during a run.
+
+## End-to-end pipeline
+
+&#91;embedded content: End-to-end optimization loop · 7 steps\]
+
+1. **Pick a target:** a model (Qwen or Llama, 0.5B to 3B) and a goal, such as "lowest cost per request with TTFT under 500 ms".
+2. **Baselines:** run vLLM and your unoptimized engine on the three workloads.
+3. **Profile:** find whether the bottleneck is memory bandwidth, compute, or Python/launch overhead.
+4. **Apply a pass:** capture the graph and apply exactly one optimizer pass.
+5. **Quality check:** score the held-out task set; reject any pass that breaks accuracy beyond the budget.
+6. **Serve:** serve the optimized model and replay the same workloads.
+7. **Compare:** compare against the baseline, vLLM and TensorRT-LLM; record gains, trade-offs and limits, then profile again for the next bottleneck.
+
+Each phase of the study plan builds one part of this loop, so by week 13 the whole loop runs end to end.
+
+## Tools by layer
+
+About 25 tools appear in the project, but only 7 need deep study: Python, PyTorch, vLLM, torch.compile/Dynamo/export, Model Optimizer, Triton, and the measurement discipline in `bench/`. Each tool is introduced in the phase that first needs it.
+
+**Depth levels:** **Deep** means you can explain its internals and debug it, because interviews probe it. **Working** means you can use it fluently and explain what it does. **Basic** means enough to get the job done.
+
+| Layer | Tool | Depth | First needed | What you use it for |
+| --- | --- | --- | --- | --- |
+| Foundations | Python (incl. asyncio) | Deep | Week 1 | Everything; async load generator and API |
+| Foundations | PyTorch | Deep | Week 1 | Model core, tensors, autograd, GPU memory |
+| Foundations | Hugging Face Transformers + safetensors | Working | Week 2 | Load weights, tokenizer, reference logits |
+| Foundations | Git, GitHub, pytest, pre-commit | Working | Week 1 | Shared repo, PR reviews with Pardha, tests |
+| Serving | vLLM | Deep | Week 3 | Main baseline, `vllm bench serve`, source reading, OSS target |
+| Serving | TensorRT-LLM (`trtllm-serve`, AutoDeploy) | Working | Week 12 | NVIDIA baseline; AutoDeploy as the reference design |
+| Serving | FastAPI + SSE | Basic | Week 11 | Thin streaming API |
+| Serving | SGLang | Basic | Week 11 | Alternative engine, RadixAttention reference |
+| Compilation | torch.compile, TorchDynamo, torch.export | Deep | Week 7 | Graph capture, graph breaks, compilation |
+| Compilation | torch.fx and the ATen pattern matcher | Working | Week 7 | Writing optimizer passes |
+| Compilation | CUDA graphs (`torch.cuda.graph`) | Working | Week 7 | Remove launch overhead in decode |
+| Optimization | NVIDIA Model Optimizer (`modelopt`) | Deep | Week 9 | PTQ (INT8, FP8, INT4 AWQ), sparsity, pruning, Diffusers |
+| Optimization | AWQ / GPTQ / llm-compressor | Working | Week 10 | Reference INT4 checkpoints |
+| Optimization | lm-evaluation-harness | Working | Week 9 | Accuracy on held-out tasks |
+| GPU and kernels | Triton | Deep | Week 6 | RMSNorm, RoPE, attention, quantized matmul |
+| GPU and kernels | CUDA C++ (`load_inline`) | Working | Week 5 | Learn threads, blocks, warps, shared memory |
+| GPU and kernels | Nsight Systems, Nsight Compute | Working | Week 6 | Timelines, kernel bottlenecks |
+| GPU and kernels | PyTorch Profiler | Working | Week 4 | First profiles, op-level timing |
+| GPU and kernels | NCCL, torch.distributed, DTensor | Basic | Week 12 | Tensor and sequence parallelism |
+| Infrastructure | Linux shell, SSH, uv or conda | Working | Week 3 | Rented GPUs and ASU SOL |
+| Infrastructure | Slurm | Basic | Week 3 | Pardha's SOL jobs |
+| Infrastructure | Docker | Basic | Week 9 | Same environment on every GPU (TRT-LLM ships as a container) |
+| Infrastructure | Colab, Kaggle, Vast.ai / RunPod | Basic | Week 3 | Free and cheap GPUs |
+| Evidence | pandas, matplotlib | Basic | Week 4 | Report tables and charts |
+| Diffusion | Hugging Face Diffusers | Basic | Week 13 | Diffusion quantization phase |
+
+## Repository layout and environment
+
+One shared repo, one folder per layer, and CPU tests that run on every PR so most work happens on a Mac.
+
+```
+infernexa/
+  model/        # Llama/Qwen decoder in plain PyTorch (phase 1)
+  engine/       # generate loop, KV cache, scheduler, paged KV blocks (phases 2, 6)
+  parallel/     # tensor and sequence parallelism (phase 6)
+  capture/      # torch.export / Dynamo capture, graph-break reports (phase 4)
+  passes/       # Pass interface + fusion, quantization, sparsity, sharding passes (phases 4-6)
+  kernels/      # Triton kernels + cuda_lab/ (phases 3-5)
+  api/          # thin OpenAI-style streaming server (phase 6)
+  baselines/    # scripts to launch pinned vLLM and TRT-LLM servers
+  bench/        # workloads, runner, metrics, evals, report.md
+  results/      # raw JSONL, manifests, traces (large files in HF Hub or Drive)
+  diffusion/    # diffusion quantization (phase 7)
+  scripts/      # run_bench.sh, sol_job.slurm, rent_setup.sh
+  tests/        # cpu/ runs in CI; gpu/ runs on demand
+  docs/         # shapes.md, profile notes, design notes
+```
+
+**Environments**
+
+| Where | Setup | Runs |
+| --- | --- | --- |
+| Mac | `uv` + Python 3.12, PyTorch with MPS, transformers, pytest | Model core, unit tests, mock engine |
+| Colab / Kaggle | `pip install` from `pyproject.toml`; models cached in Drive or Kaggle datasets | vLLM baseline, CUDA lab, TP on 2×T4 |
+| ASU SOL (Pardha) | Slurm job script, module-loaded CUDA, a pinned venv or container | Nsight, TRT-LLM, FP8, long sweeps |
+| Rented 4090 / H100 | `scripts/rent_setup.sh` installs everything in under 5 minutes | Akhil's FP8 and quoted benchmark runs |
+
+Pin versions in `pyproject.toml` and record them in every run manifest: Python, PyTorch, CUDA, driver, Triton, vLLM, TensorRT-LLM, Model Optimizer, model revision.
+
