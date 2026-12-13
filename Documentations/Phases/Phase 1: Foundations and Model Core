@@ -1,0 +1,278 @@
+# Infernexa Phase 1: Foundations and Model Core
+
+Dec 13, 2026 · @Jyotsna Akhil Paila
+
+## Summary
+
+Phase 1 runs from 14 to 27 December 2026, takes 16 hours (8 a week), and ends with your own Qwen2.5-0.5B implementation in plain PyTorch that matches Hugging Face's logits. It covers the main plan's Phase 0–1: PyTorch and transformer foundations, then the model core every later phase builds on.
+
+|  | Week 1 (14–20 Dec) | Week 2 (21–27 Dec) |
+| --- | --- | --- |
+| Theme | PyTorch + attention from first principles | A real Llama-family model from scratch |
+| Hours | 8 | 8 |
+| Hardware | Mac (CPU/MPS) | Mac; Colab only to double-check on CUDA |
+| Main output | Attention notebook, trained mini-GPT, repo with CI | `model/llama.py` that matches HF logits, `docs/shapes.md` |
+
+**Exit criteria (all must be true by 27 December):**
+
+1. You can write causal multi-head attention from memory, with every tensor shape.
+2. `pytest tests/cpu/test_model_matches_hf.py` passes: max abs logit error < 1e-3 in FP32 against `transformers` for Qwen2.5-0.5B on 5 prompts.
+3. Greedy generation from your model produces the same 20 tokens as HF for the same prompt.
+4. Both of you have reviewed and merged at least 2 of each other's PRs.
+5. You can explain, without notes, the parameter count and weight memory of your model, and why GQA shrinks the KV cache.
+
+**Model choice:** Qwen2.5-0.5B-Instruct (24 layers, hidden size 896, 14 query heads, 2 KV heads, head dim 64, vocabulary about 151K, tied embeddings, QKV bias). It is small enough for a Mac and free GPUs and uses the same architecture family as Llama. Llama-3.2-1B is the alternative if you prefer; it needs accepting Meta's license on Hugging Face. Confirm these config numbers from the model's `config.json` in session 6 (Mon 21 Dec); that check is part of the exercise.
+
+## Setup (day 1, about 1.5 hours)
+
+Everything in Phase 1 runs on a Mac. Colab is only a sanity check that the same code runs on an NVIDIA GPU.
+
+**Mac (Apple Silicon)**
+
+```bash
+# 1. Tools
+brew install uv git gh
+# 2. Clone the shared repo and create the environment
+gh repo clone <org>/infernexa && cd infernexa
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install torch transformers safetensors huggingface_hub tiktoken numpy matplotlib jupyterlab pytest pre-commit ruff
+# 3. Check PyTorch sees the Apple GPU
+python -c "import torch; print(torch.__version__, torch.backends.mps.is_available())"
+# 4. Download the model once (about 1 GB)
+huggingface-cli download Qwen/Qwen2.5-0.5B-Instruct --local-dir ~/models/qwen2.5-0.5b
+```
+
+**Colab (sanity check, free T4)**
+
+```python
+!git clone https://github.com/<org>/infernexa
+%cd infernexa
+!pip install -e . -q
+import torch; print(torch.cuda.get_device_name(0))
+!pytest tests/cpu -q   # same tests, now with device=cuda where marked
+```
+
+**Shared repo skeleton (one person sets it up, the other reviews)**
+
+```
+infernexa/
+  pyproject.toml        # pinned deps, ruff + pytest config
+  .pre-commit-config.yaml
+  .github/workflows/ci.yml   # ruff + pytest tests/cpu on every PR
+  model/__init__.py
+  model/llama.py        # week 2
+  notebooks/            # week 1 exercises (one folder each)
+  tests/cpu/
+  docs/shapes.md
+  README.md             # how to set up, how to run tests
+```
+
+**Repo rules to agree on day 1:** small PRs (under about 300 lines), every PR has a test, the other person reviews before merge, `main` is always green. Use GitHub issues for each deliverable in this doc so progress is visible.
+
+**MPS notes:** some ops fall back to CPU on MPS; set `PYTORCH_ENABLE_MPS_FALLBACK=1`. Run the HF comparison test on CPU in FP32 for exact results; MPS is for speed only.
+
+## Concepts to learn in depth
+
+These are the ideas an interviewer will probe. For each, you should be able to explain it, write it, and give its cost.
+
+**1. Tensors and PyTorch mechanics**
+
+- Shape, dtype, device, strides; views (`view`, `transpose`, `permute`) vs copies (`contiguous`, `reshape` when needed). Why `transpose` then `view` fails.
+- Broadcasting rules; `einsum` as a way to write any contraction clearly.
+- Dtypes: FP32 (8-bit exponent, 23-bit mantissa), FP16 (5, 10), BF16 (8, 7). BF16 keeps FP32's range, which is why LLMs use it.
+- `nn.Module`, `nn.Parameter`, `register_buffer`, `state_dict`, `load_state_dict(strict=True)`; safetensors files and sharded checkpoints.
+- Autograd basics (enough to train the mini-GPT): the computational graph, `.backward()`, `torch.no_grad()` / `torch.inference_mode()` for inference.
+
+**2. Scaled dot-product attention**
+
+```latex
+\mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left(\frac{QK^{\top}}{\sqrt{d_k}} + M\right)V
+```
+
+- M is the causal mask: 0 where the key position is at or before the query position, −∞ after it.
+- Shapes: Q is (B, H, S, D); QKᵀ is (B, H, S, S); the output is (B, H, S, D). The S × S score matrix is why naive attention costs O(S²) memory.
+- Stable softmax: subtract the row max before `exp`. This is the seed of FlashAttention's online softmax in phase 4.
+
+**3. Multi-head, multi-query and grouped-query attention**
+
+- MHA: H query heads and H KV heads. MQA: H query heads share 1 KV head. GQA: H query heads share H\_kv KV heads in groups (Qwen2.5-0.5B: 14 query heads, 2 KV heads, so groups of 7).
+- KV cache bytes per token, which you will use in every later phase:
+
+```latex
+\text{KV bytes per token} = 2 \cdot L \cdot H_{kv} \cdot D \cdot \text{bytes per element}
+```
+
+- For Qwen2.5-0.5B in BF16: 2 × 24 × 2 × 64 × 2 = 12,288 bytes, about 12 KB per token. With MHA (14 KV heads) it would be 7× more.
+
+**4. RoPE (rotary position embeddings)**
+
+- Rotates each pair of dimensions in Q and K by an angle proportional to the position, so QKᵀ depends only on the relative distance.
+
+```latex
+\theta_i = b^{-2i/D}, \quad (x_{2i}, x_{2i+1}) \mapsto (x_{2i}\cos m\theta_i - x_{2i+1}\sin m\theta_i,\; x_{2i}\sin m\theta_i + x_{2i+1}\cos m\theta_i)
+```
+
+- b is the RoPE base (`rope_theta` in `config.json`), m the position. Trap: HF's Llama/Qwen code uses the "rotate half" layout (pairs i and i + D/2), not adjacent pairs. Matching HF requires using its layout.
+
+**5. RMSNorm and the SwiGLU MLP**
+
+```latex
+\mathrm{RMSNorm}(x) = \frac{x}{\sqrt{\tfrac{1}{d}\sum_j x_j^2 + \epsilon}} \odot g \qquad \mathrm{MLP}(x) = W_{down}\big(\mathrm{SiLU}(W_{gate}x) \odot W_{up}x\big)
+```
+
+- RMSNorm drops LayerNorm's mean subtraction and bias: cheaper, same quality. Compute it in FP32 even for BF16 inputs.
+- Pre-norm residual block: `h = x + attn(norm1(x))`, then `out = h + mlp(norm2(h))`.
+
+**6. The full decoder and generation**
+
+- Token IDs → embedding → L decoder layers → final RMSNorm → LM head (tied to the embedding in Qwen2.5-0.5B) → logits → next token.
+- BPE tokenization and the chat template (`tokenizer.apply_chat_template`); special tokens and stop tokens.
+- Greedy vs temperature sampling, top-k, top-p.
+
+**7. Cost arithmetic**
+
+- Parameters per layer ≈ attention (4 projections, smaller with GQA) + MLP (3 matrices of hidden × intermediate). Count Qwen2.5-0.5B's exactly and check against `sum(p.numel())`.
+- Weight memory = parameters × bytes per parameter. FLOPs per generated token ≈ 2 × parameters.
+
+## Week 1 (14–20 December): PyTorch and attention from first principles
+
+Five sessions, 8 hours. Move days around as needed; keep the order.
+
+| Day | Session | Time | Tasks | Done when |
+| --- | --- | --- | --- | --- |
+| Mon 14 Dec | 1. Setup and kickoff | 1.5 h | Mac setup (see Setup); repo skeleton, CI and pre-commit; 15-min call with Pardha to split the week; skim IE ch. 2.1 | CI runs green on a trivial test PR |
+| Tue 15 Dec | 2. Tensor drills | 1.5 h | Notebook `01_tensors`: 15 drills on shapes, strides, views vs copies, broadcasting, `einsum`, dtypes; compare FP32/FP16/BF16 rounding on the same numbers | Every drill has an `assert` on shape and value |
+| Wed 16 Dec | 3. Attention by hand | 1.5 h | Notebook `02_attention`: compute attention for 4 tokens, D = 8, step by step (scores, mask, softmax, weighted sum); then batched multi-head version; match `F.scaled_dot_product_attention(is_causal=True)` | Max error < 1e-6 vs SDPA |
+| Fri 18 Dec | 4. Build a GPT | 2 h | Watch Karpathy's "Let's build GPT" (first 1 h 20 min at 1.5×, coding along); write `notebooks/03_minigpt/model.py`: embeddings, causal self-attention block, MLP, LayerNorm, LM head | Forward pass runs; loss at init ≈ ln(vocab size) |
+| Sat 19–Sun 20 Dec | 5. Train and sync | 1.5 h | Train the mini-GPT on Tiny Shakespeare on MPS for 10 minutes; sample text; then weekly sync with Pardha (45 min): review PRs, discuss the questions below, log what confused you | Loss under 1.7 and readable samples; both PRs merged |
+
+**Week 1 reading (about 1.5 hours, spread across the week):** IE ch. 2.1–2.2.3; HO ch. 2 "Inside the Mind of a Transformer" (LLM evolution, autoregressive nature, decoder-only architecture, attention).
+
+**Week 1 checkpoint questions:**
+
+1. What is the shape of every tensor in one attention head for B = 2, S = 5, D = 8?
+2. Why does the loss at initialization equal about ln(vocab size)?
+3. Why do you need `contiguous()` after `transpose` before `view`?
+
+## Week 2 (21–27 December): a real model from scratch
+
+Five sessions, 8 hours. The holiday falls on Fri 25 December, so the plan front-loads Monday to Wednesday.
+
+| Day | Session | Time | Tasks | Done when |
+| --- | --- | --- | --- | --- |
+| Mon 21 Dec | 6. Read the real architecture | 1.5 h | Open Qwen2.5-0.5B's `config.json` and HF's `modeling_qwen2.py`; list every module and its weight names from the safetensors index; write `docs/shapes.md` (all shapes through one layer); count parameters by hand | Hand count matches `sum(p.numel())` |
+| Tue 22 Dec | 7. Building blocks | 2 h | `model/llama.py`: `RMSNorm`, `RotaryEmbedding` (rotate-half layout, `rope_theta` from config), `MLP` (SwiGLU); unit test each against the matching HF module with copied weights | Each block matches HF < 1e-5 |
+| Wed 23 Dec | 8. Attention with GQA | 1.5 h | `Attention` with QKV bias, GQA (repeat KV heads, or `enable_gqa` in SDPA), causal mask, output projection; `DecoderLayer` with pre-norm residuals | Layer 0 output matches HF < 1e-5 |
+| Sat 26 Dec | 9. Load weights, full model | 1.5 h | `Model` + tied LM head; `load_hf_weights()` mapping safetensors names to your modules with `strict=True`; `tests/cpu/test_model_matches_hf.py` on 5 prompts | Logits match HF < 1e-3 in FP32 |
+| Sun 27 Dec | 10. Generate and wrap up | 1.5 h | Greedy `generate()` with the chat template (no KV cache yet, which is phase 2); compare 20 tokens with HF; time both on Mac CPU and MPS; weekly sync and retro with Pardha | Same 20 tokens as HF; exit criteria all met |
+
+**Week 2 reading (about 1.5 hours):** IE ch. 2.2.4 (MoE, for context) and 2.4.1 (arithmetic intensity, a preview of phase 2); HO ch. 2 "Executing LLM Generation: A Step-by-Step Walkthrough" and "Model Prediction, Line by Line".
+
+**Common traps (budget time for them):**
+
+- RoPE layout mismatch (rotate-half vs interleaved) gives plausible but wrong logits.
+- Forgetting Qwen's bias on Q, K and V projections (Llama has none).
+- RMSNorm epsilon or computing it in BF16 instead of FP32.
+- Tied embeddings: the LM head weight is the embedding matrix; it may not appear separately in the checkpoint.
+- Comparing in BF16 and chasing tiny differences; compare in FP32 first.
+
+**Week 2 checkpoint questions:**
+
+1. How many parameters sit in the embedding vs the 24 layers? Why is the embedding share so large for a 0.5B model?
+2. Why does GQA need you to repeat (or broadcast) the KV heads, and what does that cost?
+3. Generation without a KV cache recomputes everything each token. How does its time grow with output length?
+
+## Exercises and deliverables
+
+Tick these off as PRs merge. Each one lives in the shared repo and has a reviewer.
+
+**Week 1**
+
+- [ ] Repo skeleton with `pyproject.toml`, pre-commit (ruff), CI running `pytest tests/cpu` on every PR
+- [ ] `notebooks/01_tensors`: 15 drills with asserts (views, strides, broadcasting, `einsum`, dtype rounding)
+- [ ] `notebooks/02_attention`: attention by hand on 4 tokens, then batched multi-head, matched to SDPA
+- [ ] `notebooks/03_minigpt`: GPT trained on Tiny Shakespeare on MPS, with a loss curve and samples
+- [ ] `docs/learning-log.md`: what each of you found confusing this week, and how it was resolved
+
+**Week 2**
+
+- [ ] `docs/shapes.md`: every tensor shape through one Qwen2.5 layer, in terms of B, S, H, H\_kv, D, hidden and intermediate sizes
+- [ ] `docs/param-count.md`: hand parameter count, weight memory in FP32, BF16, INT8 and INT4, and KV bytes per token
+- [ ] `model/llama.py`: RMSNorm, RoPE, SwiGLU MLP, GQA attention, decoder layer, model, tied LM head
+- [ ] `model/loader.py`: safetensors → your modules, `strict=True`
+- [ ] `tests/cpu/test_blocks.py`: each block vs HF with copied weights
+- [ ] `tests/cpu/test_model_matches_hf.py`: full-model logits on 5 prompts, FP32, < 1e-3
+- [ ] `model/generate.py`: greedy generation (no cache) matching HF for 20 tokens
+- [ ] First row of `bench/report.md`: HF vs your model, tokens/sec on Mac CPU and MPS (labeled "Mac, not a benchmark")
+
+**Stretch (only if ahead)**
+
+- [ ] Swap in `F.scaled_dot_product_attention` vs your manual attention and time both on MPS
+- [ ] Load Llama-3.2-1B with the same code by reading its config (no QKV bias, different RoPE scaling)
+- [ ] Add top-k / top-p / temperature sampling with a seeded test
+
+## Reading and resources
+
+Read in this order; each item is tied to the session that needs it.
+
+| When | Source | Section | Why |
+| --- | --- | --- | --- |
+| Session 1 | *Inference Engineering* (IE) | ch. 2.1 Neural Networks (linear layers and matmul, activation functions) | Matmuls are the whole cost model |
+| Sessions 2–3 | IE | ch. 2.2.1–2.2.3 LLM architecture, transformer blocks, attention | The model you are about to build |
+| Session 3 | *Hands-On LLM Serving and Optimization* (HO) | ch. 2 "Inside the Mind of a Transformer": LLM evolution, autoregressive nature, decoder-only architecture, calculating attention | Same ideas, with code |
+| Session 4 | Andrej Karpathy, "Let's build GPT: from scratch, in code, spelled out" (YouTube) | First 1 h 20 min | You code along |
+| Session 4 | Paper: "Attention Is All You Need" (Vaswani et al., 2017) | Sections 3.1–3.5 | The original definitions |
+| Session 6 | HO | ch. 2 "Executing LLM Generation: A Step-by-Step Walkthrough", "Run the Qwen Model", "Model Prediction, Line by Line" | Uses the same Qwen family |
+| Session 6 | Hugging Face `transformers` source | `models/qwen2/modeling_qwen2.py` | Your reference implementation |
+| Session 7 | Paper: RoFormer (Su et al.) | Sections 3.1–3.4 | RoPE derivation |
+| Session 7 | Paper: "Root Mean Square Layer Normalization" (Zhang and Sennrich) and "GLU Variants Improve Transformer" (Shazeer) | Abstracts and main formulas | RMSNorm and SwiGLU |
+| Session 8 | Paper: "GQA: Training Generalized Multi-Query Transformer Models" (Ainslie et al.) | Sections 1–2 | GQA and why it saves KV cache |
+| Session 9 | IE | ch. 2.2.4 MoE; ch. 2.4.1 Ops:Byte ratio and arithmetic intensity | Context for later phases |
+| Optional | Karpathy, "Deep Dive into LLMs like ChatGPT"; Hugging Face LLM Course ch. 1–2; Jay Alammar, "The Illustrated Transformer" | Any time | Intuition and visuals |
+| Optional | 3Blue1Brown, "Attention in transformers, step-by-step" | Any time | Visual intuition for attention |
+
+**Code to read:** nanoGPT (`model.py`, about 300 lines), then `modeling_qwen2.py`. Notice how much of the HF file is configuration and caching versus the core math.
+
+## Questions to think about
+
+Discuss these at the weekly sync. Write each answer in `docs/learning-log.md` with the numbers you measured.
+
+1. Why divide by √d in attention? Try removing it in your notebook: what happens to the softmax distribution, and to FP16 overflow?
+2. Why does GQA shrink the KV cache but barely change quality? By how much does it shrink it for Qwen2.5-0.5B?
+3. Where do the parameters live in Qwen2.5-0.5B: embeddings, attention or MLP? How would the split change in a 70B model?
+4. Why does RoPE rotate Q and K but not V?
+5. Why do your logits match HF closely in FP32 but drift in BF16? Is the drift a bug?
+6. Why do modern models use pre-norm instead of post-norm residual blocks?
+7. If generation without a KV cache recomputes all previous tokens, what is the total work to generate N tokens? What does the KV cache change? (This sets up phase 2.)
+
+## Latest developments (checked December 2026)
+
+- New open models mix attention types: GQA in Qwen and Llama, DeepSeek's multi-head latent attention (MLA), sliding-window layers, MoE layers and some state-space hybrids (for example NVIDIA Nemotron). Master GQA now; MLA is the natural next read.
+- Low precision now starts at release: NVIDIA ships NVFP4 checkpoints of Nemotron 3 models made with [Model Optimizer](https://github.com/NVIDIA/Model-Optimizer). You will quantize your own model in phase 5.
+- [PyTorch 2.12](https://pytorch.org/blog/pytorch-2-12/) (May 2026) can save and load MX low-precision formats with `torch.export`, and inference stacks such as vLLM v0.33 already build on PyTorch 2.14. The `nn.Module` you write this phase is exactly what those tools capture in phase 4.
+- PyTorch's SDPA supports `enable_gqa=True`, so production code no longer repeats KV heads in memory. Implement the repeat yourself first, then switch and compare.
+
+## Interview prep notes
+
+- **Whiteboard:** write causal multi-head attention from memory, with shapes at every line. Then convert it to GQA.
+- **Explain in 2 minutes:** the life of one token through a decoder layer (embedding, RMSNorm, attention with RoPE, residual, RMSNorm, SwiGLU MLP, residual).
+- **Numbers to know cold:** Llama-3-70B weights are about 140 GB in BF16, 70 GB in FP8, 35 GB in INT4; FLOPs per token ≈ 2 × parameters; KV bytes per token = 2 × L × H\_kv × D × bytes.
+- **Debugging story:** keep a note of the hardest mismatch you hit while matching HF logits (RoPE layout is the usual one). "How I found it" is a strong answer to "tell me about a hard bug".
+- **Coding:** start 2 LeetCode mediums a week (arrays, hashing, two pointers this phase); the JD asks for strong algorithms fundamentals.
+
+## Split with Pardha
+
+You both learn every concept; the split is only about who writes which PR. Each of you reviews the other's PR before merge.
+
+| Session | Akhil | Pardha |
+| --- | --- | --- |
+| 1. Setup | Repo skeleton, pre-commit, CI | `README` setup steps, test on Colab and SOL |
+| 2–3. Notebooks | Tensor drills | Attention by hand |
+| 4–5. Mini-GPT | Both build it separately (for learning), then compare | Both build it separately (for learning), then compare |
+| 6. Shapes | `docs/shapes.md` | `docs/param-count.md` |
+| 7. Blocks | RMSNorm + SwiGLU MLP | RoPE |
+| 8. Attention | GQA attention | Decoder layer + block tests |
+| 9. Full model | Weight loader | Full-model HF test |
+| 10. Generate | `generate()` | Timing row in `bench/report.md` |
+
+Swap roles in Phase 2 so each of you writes both kinds of code. Weekly sync: Sunday, 45 minutes, using the questions above.
